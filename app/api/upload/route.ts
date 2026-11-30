@@ -12,7 +12,6 @@ export async function POST(request: Request) {
         maximumSizeInBytes: 100 * 1024 * 1024,
         addRandomSuffix: true,
       }),
-      onUploadCompleted: async () => {},
     });
     return NextResponse.json(json);
   } catch (error) {

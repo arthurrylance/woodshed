@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { upload } from "@vercel/blob/client";
-import type { Analysis } from "@/lib/dsp";
+import type { Analysis, AnalyzeOpts } from "@/lib/dsp";
 import {
   chordLabel, diatonicChords, keyName, noteName, suggestedProgressions, suggestTuning, TUNINGS, usesFlats, type Mode,
 } from "@/lib/music";
@@ -18,6 +18,35 @@ const RECENT_KEY = "woodshed:recent";
 
 const loadRecents = (): Recent[] => { try { return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]"); } catch { return []; } };
 const saveRecents = (r: Recent[]) => { try { localStorage.setItem(RECENT_KEY, JSON.stringify(r.slice(0, 12))); } catch {} };
+
+function runAnalysis(samples: Float32Array, sr: number, opts: AnalyzeOpts | undefined, onProgress: (p: number, label: string) => void) {
+  return new Promise<{ worker: Worker; result: Promise<Analysis> }>((resolveOuter) => {
+    const w = new Worker(new URL("../lib/analysis.worker.ts", import.meta.url), { type: "module" });
+    const result = new Promise<Analysis>((resolve, reject) => {
+      w.onmessage = (e) => {
+        if (e.data.type === "progress") onProgress(e.data.p, e.data.label);
+        if (e.data.type === "done") { resolve(e.data.result); w.terminate(); }
+        if (e.data.type === "error") { reject(new Error(e.data.message)); w.terminate(); }
+      };
+    });
+    w.postMessage({ samples, sr, opts }, [samples.buffer]);
+    resolveOuter({ worker: w, result });
+  });
+}
+
+/** Decode one or more audio sources and mix them to mono at `sr`. */
+async function decodeMono(sources: (ArrayBuffer | string)[], sr: number) {
+  const ctx = new AudioContext();
+  const bufs = await Promise.all(sources.map(async (src) => {
+    const data = typeof src === "string" ? await (await fetch(src)).arrayBuffer() : src;
+    return ctx.decodeAudioData(data);
+  }));
+  ctx.close();
+  const dur = Math.max(...bufs.map((b) => b.duration));
+  const off = new OfflineAudioContext(1, Math.ceil(dur * sr), sr);
+  for (const b of bufs) { const n = off.createBufferSource(); n.buffer = b; n.connect(off.destination); n.start(); }
+  return (await off.startRendering()).getChannelData(0).slice();
+}
 
 export default function Home() {
   const [file, setFile] = useState<File | null>(null);
@@ -36,6 +65,7 @@ export default function Home() {
   const [tunerOpen, setTunerOpen] = useState(false);
   const [recents, setRecents] = useState<Recent[]>([]);
   const [drag, setDrag] = useState(false);
+  const [refining, setRefining] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const workerRef = useRef<Worker | null>(null);
   const runId = useRef(0);
@@ -60,29 +90,17 @@ export default function Home() {
     setMixUrl(URL.createObjectURL(f));
     setProgress({ p: 0.01, label: "Decoding" });
     try {
-      const ctx = new AudioContext();
-      const decoded = await ctx.decodeAudioData(await f.arrayBuffer());
-      ctx.close();
       const sr = 22050;
-      const off = new OfflineAudioContext(1, Math.ceil(decoded.duration * sr), sr);
-      const src = off.createBufferSource();
-      src.buffer = decoded;
-      src.connect(off.destination);
-      src.start();
-      const rendered = await off.startRendering();
+      const samples = await decodeMono([await f.arrayBuffer()], sr);
       if (id !== runId.current) return;
-      const samples = rendered.getChannelData(0).slice();
-      const w = new Worker(new URL("../lib/analysis.worker.ts", import.meta.url), { type: "module" });
-      workerRef.current = w;
-      w.onmessage = (e) => {
-        if (id !== runId.current) return;
-        if (e.data.type === "progress") setProgress({ p: e.data.p, label: e.data.label });
-        if (e.data.type === "done") { setAnalysis(e.data.result); setProgress(null); w.terminate(); }
-        if (e.data.type === "error") { setError(e.data.message); setProgress(null); w.terminate(); }
-      };
-      w.postMessage({ samples, sr }, [samples.buffer]);
-    } catch {
-      setError("Couldn't read that file. Try an MP3, WAV, M4A or FLAC.");
+      const { worker, result } = await runAnalysis(samples, sr, undefined, (p, label) => { if (id === runId.current) setProgress({ p, label }); });
+      workerRef.current = worker;
+      const a = await result;
+      if (id !== runId.current) return;
+      setAnalysis(a); setProgress(null);
+    } catch (e) {
+      if (id !== runId.current) return;
+      setError(e instanceof Error && e.message && !/decode/i.test(e.message) ? e.message : "Couldn't read that file. Try an MP3, WAV, M4A or FLAC.");
       setProgress(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -92,10 +110,31 @@ export default function Home() {
     reset();
     runId.current++;
     setTitle(r.title);
-    setAnalysis(r.analysis);
+    setAnalysis({ ...r.analysis, beats: r.analysis.beats ?? [] });
     setStems(r.stems);
     setSep("done");
   };
+
+  /** Re-detect key & chords from the pitched stems only (no drums or vocals to confuse it). */
+  async function refineFromStems(st: Record<string, string>, base: Analysis): Promise<Analysis> {
+    const urls = ["guitar", "bass", "piano", "other"].map((k) => st[k]).filter(Boolean);
+    if (!urls.length) return base;
+    const id = runId.current;
+    setRefining(true);
+    try {
+      const sr = 22050;
+      const samples = await decodeMono(urls, sr);
+      const { result } = await runAnalysis(samples, sr, { beats: base.beats, bpm: base.bpm }, () => {});
+      const r = await result;
+      const refined: Analysis = { ...r, bpm: base.bpm, beats: base.beats, cents: base.cents, aRef: base.aRef, duration: base.duration };
+      if (id === runId.current) setAnalysis(refined);
+      return refined;
+    } catch {
+      return base;
+    } finally {
+      if (id === runId.current) setRefining(false);
+    }
+  }
 
   async function separate() {
     if (!file || !analysis) return;
@@ -119,7 +158,8 @@ export default function Home() {
         const j = await res.json();
         if (j.status === "succeeded" && j.stems) {
           setStems(j.stems); setSep("done"); setSepProgress(null);
-          const entry: Recent = { id: predId, title, created: Date.now(), analysis, stems: j.stems };
+          const refined = await refineFromStems(j.stems, analysis);
+          const entry: Recent = { id: predId, title, created: Date.now(), analysis: refined, stems: j.stems };
           const next = [entry, ...loadRecents().filter((r) => r.id !== predId)];
           saveRecents(next); setRecents(next);
           return;
@@ -261,7 +301,8 @@ export default function Home() {
                 </div>
                 {sep === "processing" && <p className="muted small">Splitting into vocals, guitar, bass, drums, keys and other. Usually 1–3 minutes — the first run can take longer while the model warms up.</p>}
                 {sepError && <p className="error">{sepError}</p>}
-                {tracks.length > 0 && <Player tracks={tracks} chords={analysis.chords} flats={flats} duration={analysis.duration} />}
+                {refining && <p className="muted small"><span className="pulse" /> Re-reading chords from the guitar, bass and keys stems…</p>}
+                {tracks.length > 0 && <Player tracks={tracks} chords={analysis.chords} beats={analysis.beats ?? []} flats={flats} duration={analysis.duration} />}
               </section>
 
               <section className="block">

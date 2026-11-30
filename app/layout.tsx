@@ -6,7 +6,7 @@ export const metadata: Metadata = {
   description: "Split a song into stems, and get its key, chords, tuning and pentatonic positions for guitar practice.",
 };
 
-export const viewport: Viewport = { themeColor: "#0f0f0e", width: "device-width", initialScale: 1 };
+export const viewport: Viewport = { themeColor: "#000000", width: "device-width", initialScale: 1 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
